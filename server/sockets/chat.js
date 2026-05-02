@@ -85,10 +85,48 @@ const socketHandler = (io) => {
       try {
         const { roomId, receiverId, content, type } = data;
         
+        if (!content || !content.trim()) {
+          socket.emit('error', { message: '消息内容不能为空' });
+          return;
+        }
+        
         const consultation = await Consultation.findById(roomId);
         
         if (!consultation) {
           socket.emit('error', { message: '咨询不存在' });
+          return;
+        }
+        
+        let hasPermission = false;
+        
+        if (consultation.userId.toString() === socket.user._id.toString()) {
+          hasPermission = true;
+        } else if (socket.user.role === 'lawyer') {
+          const lawyer = await Lawyer.findOne({ userId: socket.user._id });
+          if (lawyer && consultation.lawyerId.toString() === lawyer._id.toString()) {
+            hasPermission = true;
+          }
+        }
+        
+        if (!hasPermission) {
+          socket.emit('error', { message: '无权限在此咨询中发送消息' });
+          return;
+        }
+        
+        let validReceiver = false;
+        if (socket.user.role === 'user') {
+          const lawyer = await Lawyer.findById(consultation.lawyerId);
+          if (lawyer && lawyer.userId.toString() === receiverId) {
+            validReceiver = true;
+          }
+        } else if (socket.user.role === 'lawyer') {
+          if (consultation.userId.toString() === receiverId) {
+            validReceiver = true;
+          }
+        }
+        
+        if (!validReceiver) {
+          socket.emit('error', { message: '无效的接收者' });
           return;
         }
         

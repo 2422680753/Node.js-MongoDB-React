@@ -4,6 +4,7 @@ const Message = require('./Message');
 const Document = require('./Document');
 const Review = require('./Review');
 const Consultation = require('./Consultation');
+const FileUpload = require('./FileUpload');
 
 module.exports = {
   User,
@@ -11,5 +12,6 @@ module.exports = {
   Message,
   Document,
   Review,
-  Consultation
+  Consultation,
+  FileUpload
 };

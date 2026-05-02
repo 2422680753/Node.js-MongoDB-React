@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { documentApi } from '../services/api';
+import { documentApi, chunkUploadApi } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 
 const Documents = () => {
   const [documents, setDocuments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadingFile, setUploadingFile] = useState(null);
   const [selectedDocument, setSelectedDocument] = useState(null);
   const [showAnnotationModal, setShowAnnotationModal] = useState(false);
   const [newAnnotation, setNewAnnotation] = useState('');
@@ -32,19 +34,36 @@ const Documents = () => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const maxSize = 100 * 1024 * 1024;
+    if (file.size > maxSize) {
+      alert('文件大小不能超过100MB');
+      return;
+    }
+
     setUploading(true);
-    const formData = new FormData();
-    formData.append('document', file);
-    formData.append('title', file.name);
+    setUploadProgress(0);
+    setUploadingFile(file.name);
 
     try {
-      const response = await documentApi.upload(formData);
-      setDocuments(prev => [response.data.document, ...prev]);
-      alert('文档上传成功！');
+      const result = await chunkUploadApi.uploadFileWithChunks(
+        file, 
+        null, 
+        (progress) => {
+          setUploadProgress(Math.round(progress));
+        }
+      );
+      
+      if (result.success) {
+        fetchDocuments();
+        alert(result.exists ? '文件已存在，跳过上传！' : '文档上传成功！');
+      }
     } catch (error) {
-      alert(error.response?.data?.message || '上传失败');
+      console.error('上传失败:', error);
+      alert(error.response?.data?.message || '上传失败，请重试');
     } finally {
       setUploading(false);
+      setUploadProgress(0);
+      setUploadingFile(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -134,6 +153,33 @@ const Documents = () => {
           multiple
         />
       </div>
+
+      {uploading && (
+        <div className="card mb-4">
+          <div className="flex justify-between items-center mb-2">
+            <span>正在上传: {uploadingFile}</span>
+            <span>{uploadProgress}%</span>
+          </div>
+          <div style={{ 
+            width: '100%', 
+            height: '10px', 
+            backgroundColor: '#e5e7eb', 
+            borderRadius: '5px',
+            overflow: 'hidden'
+          }}>
+            <div style={{
+              width: `${uploadProgress}%`,
+              height: '100%',
+              backgroundColor: '#2563eb',
+              borderRadius: '5px',
+              transition: 'width 0.3s ease'
+            }} />
+          </div>
+          <div className="text-muted text-center" style={{ marginTop: '0.5rem', fontSize: '0.875rem' }}>
+            支持分片上传和断点续传，大文件更稳定
+          </div>
+        </div>
+      )}
 
       <div className="grid" style={{ gridTemplateColumns: '1fr 2fr' }}>
         <div>
