@@ -2,57 +2,169 @@ import axios from 'axios';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 const CHUNK_SIZE = 5 * 1024 * 1024;
-const MAX_RETRIES = 3;
-const RETRY_DELAY = 1000;
+const MAX_RETRIES = 5;
+const RETRY_DELAY_BASE = 1000;
+const RETRY_DELAY_MAX = 10000;
 const UPLOAD_TIMEOUT = 5 * 60 * 1000;
+const CONCURRENT_CHUNKS = 3;
+const HEARTBEAT_INTERVAL = 30000;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const calculateFileHash = async (file) => {
+class UploadError extends Error {
+  constructor(message, { isRecoverable = true, retryAfter = null } = {}) {
+    super(message);
+    this.name = 'UploadError';
+    this.isRecoverable = isRecoverable;
+    this.retryAfter = retryAfter;
+  }
+}
+
+const calculateFileHash = async (file, onProgress = null) => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     const chunkSize = 64 * 1024;
-    const hash = crypto.subtle ? crypto.subtle.createHash?.('sha-256') : null;
+    let processed = 0;
+    const totalChunks = Math.ceil(file.size / chunkSize);
     
-    if (hash) {
-      let offset = 0;
-      const readNextChunk = () => {
-        const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
+    if (crypto.subtle && crypto.subtle.digest) {
+      const readNextChunk = async () => {
+        if (processed >= file.size) {
+          const simpleHash = `${file.name}-${file.size}-${file.lastModified}`;
+          const encoder = new TextEncoder();
+          const data = encoder.encode(simpleHash);
+          crypto.subtle.digest('SHA-256', data).then(hashBuffer => {
+            const hashArray = Array.from(new Uint8Array(hashBuffer));
+            const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+            resolve(hashHex);
+          }).catch(() => {
+            resolve(simpleHash);
+          });
+          return;
+        }
+        
+        const slice = file.slice(processed, Math.min(processed + chunkSize, file.size));
         reader.readAsArrayBuffer(slice);
       };
       
       reader.onload = (e) => {
-        hash.update(e.target.result);
-        offset += chunkSize;
-        if (offset < file.size) {
-          readNextChunk();
-        } else {
-          const hashBuffer = hash.digest();
-          const hashArray = Array.from(new Uint8Array(hashBuffer));
-          const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-          resolve(hashHex);
+        processed += e.target.result.byteLength;
+        
+        if (onProgress) {
+          const progress = (processed / file.size) * 100;
+          onProgress(progress);
         }
+        
+        readNextChunk();
       };
       
       reader.onerror = reject;
       readNextChunk();
     } else {
       const simpleHash = `${file.name}-${file.size}-${file.lastModified}`;
-      const encoder = new TextEncoder();
-      const data = encoder.encode(simpleHash);
-      if (crypto.subtle) {
-        crypto.subtle.digest('SHA-256', data).then(hashBuffer => {
-          const hashArray = Array.from(new Uint8Array(hashBuffer));
-          const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-          resolve(hashHex);
-        }).catch(() => {
-          resolve(simpleHash);
-        });
-      } else {
-        resolve(simpleHash);
-      }
+      resolve(simpleHash);
     }
   });
+};
+
+const getRetryDelay = (attempt) => {
+  const delay = RETRY_DELAY_BASE * Math.pow(2, attempt - 1);
+  return Math.min(delay, RETRY_DELAY_MAX);
+};
+
+const isRetriableError = (error) => {
+  if (!error) return false;
+  
+  if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT' || error.code === 'ERR_NETWORK') {
+    return true;
+  }
+  
+  if (!error.response) {
+    return true;
+  }
+  
+  const status = error.response.status;
+  return status >= 500 || status === 429;
+};
+
+const withExponentialBackoff = async (operation, options = {}) => {
+  const { 
+    maxRetries = MAX_RETRIES, 
+    onRetry = null,
+    shouldRetry = isRetriableError
+  } = options;
+  
+  let lastError;
+  
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await operation(attempt);
+    } catch (error) {
+      lastError = error;
+      
+      if (attempt === maxRetries) {
+        break;
+      }
+      
+      if (!shouldRetry(error)) {
+        throw error;
+      }
+      
+      const delay = getRetryDelay(attempt);
+      
+      if (onRetry) {
+        onRetry(attempt, error, delay);
+      }
+      
+      console.warn(`上传操作尝试 ${attempt} 失败，将在 ${delay}ms 后重试:`, error.message);
+      
+      await sleep(delay);
+    }
+  }
+  
+  throw lastError;
+};
+
+const saveUploadState = (fileHash, state) => {
+  try {
+    const key = `upload_state_${fileHash}`;
+    localStorage.setItem(key, JSON.stringify({
+      ...state,
+      timestamp: Date.now()
+    }));
+  } catch (error) {
+    console.warn('保存上传状态失败:', error);
+  }
+};
+
+const loadUploadState = (fileHash) => {
+  try {
+    const key = `upload_state_${fileHash}`;
+    const stored = localStorage.getItem(key);
+    if (!stored) return null;
+    
+    const state = JSON.parse(stored);
+    const age = Date.now() - state.timestamp;
+    
+    if (age > 24 * 60 * 60 * 1000) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    
+    return state;
+  } catch (error) {
+    console.warn('加载上传状态失败:', error);
+    return null;
+  }
+};
+
+const clearUploadState = (fileHash) => {
+  try {
+    const key = `upload_state_${fileHash}`;
+    localStorage.removeItem(key);
+  } catch (error) {
+    console.warn('清除上传状态失败:', error);
+  }
 };
 
 const api = axios.create({
@@ -96,8 +208,8 @@ api.interceptors.response.use(
       originalRequest._retry = true;
       originalRequest._retryCount = (originalRequest._retryCount || 0) + 1;
       
-      if (originalRequest._retryCount <= MAX_RETRIES) {
-        const delay = RETRY_DELAY * Math.pow(2, originalRequest._retryCount - 1);
+      if (originalRequest._retryCount <= 3) {
+        const delay = RETRY_DELAY_BASE * Math.pow(2, originalRequest._retryCount - 1);
         await sleep(delay);
         return api(originalRequest);
       }
@@ -131,15 +243,18 @@ export const chunkUploadApi = {
   initializeUpload: async (file, consultationId = null) => {
     const fileHash = await calculateFileHash(file);
     
-    const response = await uploadApi.post('/upload/initialize', {
-      fileName: file.name,
-      fileSize: file.size,
-      fileType: file.type,
-      fileHash,
-      consultationId
+    const result = await withExponentialBackoff(async () => {
+      const response = await uploadApi.post('/upload/initialize', {
+        fileName: file.name,
+        fileSize: file.size,
+        fileType: file.type,
+        fileHash,
+        consultationId
+      });
+      return response.data;
     });
     
-    return response.data;
+    return { ...result, fileHash };
   },
 
   uploadChunk: async (uploadId, chunkIndex, chunk, onProgress = null) => {
@@ -156,117 +271,291 @@ export const chunkUploadApi = {
       }
     };
     
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        const response = await uploadApi.post('/upload/chunk', formData, config);
+    const result = await withExponentialBackoff(
+      async (attempt) => {
+        const response = await uploadApi.post('/upload/chunk', formData, {
+          ...config,
+          headers: {
+            'X-Upload-Attempt': attempt
+          }
+        });
         return response.data;
-      } catch (error) {
-        if (attempt === MAX_RETRIES) {
-          throw error;
+      },
+      {
+        maxRetries: MAX_RETRIES,
+        onRetry: (attempt, error, delay) => {
+          console.warn(`分片 ${chunkIndex} 上传尝试 ${attempt} 失败，将在 ${delay}ms 后重试`);
         }
-        await sleep(RETRY_DELAY * attempt);
       }
-    }
+    );
+    
+    return result;
   },
 
   completeUpload: async (uploadId) => {
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      try {
+    const result = await withExponentialBackoff(
+      async () => {
         const response = await uploadApi.post('/upload/complete', { uploadId });
         return response.data;
-      } catch (error) {
-        if (attempt === MAX_RETRIES) {
-          throw error;
+      },
+      {
+        maxRetries: 3,
+        shouldRetry: (error) => {
+          if (error.response?.status === 400 && 
+              error.response.data?.message?.includes('未完成')) {
+            return false;
+          }
+          return isRetriableError(error);
         }
-        await sleep(RETRY_DELAY * attempt);
       }
-    }
+    );
+    
+    return result;
   },
 
   abortUpload: async (uploadId) => {
-    const response = await uploadApi.delete(`/upload/${uploadId}`);
-    return response.data;
+    try {
+      const response = await uploadApi.delete(`/upload/${uploadId}`);
+      return response.data;
+    } catch (error) {
+      console.warn('取消上传失败:', error);
+      return { success: false, message: error.message };
+    }
   },
 
   getUploadStatus: async (uploadId) => {
-    const response = await uploadApi.get(`/upload/${uploadId}/status`);
-    return response.data;
+    try {
+      const response = await uploadApi.get(`/upload/${uploadId}/status`);
+      return response.data;
+    } catch (error) {
+      console.warn('获取上传状态失败:', error);
+      return null;
+    }
   },
 
-  uploadFileWithChunks: async (file, consultationId = null, onProgress = null) => {
+  uploadFileWithChunks: async (file, consultationId = null, callbacks = {}) => {
+    const {
+      onProgress = null,
+      onError = null,
+      onComplete = null,
+      onRetry = null,
+      onPause = null,
+      onResume = null
+    } = callbacks;
+    
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
     
-    const initResult = await chunkUploadApi.initializeUpload(file, consultationId);
+    let initResult;
+    let fileHash;
+    let savedState = null;
     
-    if (initResult.exists) {
-      return {
-        success: true,
-        exists: true,
-        documentId: initResult.documentId,
-        fileName: file.name
-      };
+    try {
+      initResult = await chunkUploadApi.initializeUpload(file, consultationId);
+      fileHash = initResult.fileHash;
+      
+      savedState = loadUploadState(fileHash);
+      
+      if (initResult.exists) {
+        clearUploadState(fileHash);
+        if (onComplete) {
+          onComplete({
+            success: true,
+            exists: true,
+            documentId: initResult.documentId,
+            fileName: file.name
+          });
+        }
+        return {
+          success: true,
+          exists: true,
+          documentId: initResult.documentId,
+          fileName: file.name
+        };
+      }
+    } catch (error) {
+      if (onError) {
+        onError(error);
+      }
+      throw error;
     }
     
     const uploadId = initResult.uploadId;
-    const missingChunks = initResult.missingChunks || [];
-    
+    let missingChunks = initResult.missingChunks || [];
     let uploadedChunks = initResult.uploadedChunks || 0;
-    const results = [];
     
-    const chunkUploadPromises = [];
-    const concurrency = 3;
-    let currentChunk = 0;
-    
-    const uploadNextChunk = async () => {
-      while (currentChunk < totalChunks) {
-        const chunkIndex = currentChunk++;
-        
-        if (initResult.resumed && !missingChunks.includes(chunkIndex)) {
-          continue;
-        }
-        
-        const start = chunkIndex * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, file.size);
-        const chunk = file.slice(start, end);
-        
-        const result = await chunkUploadApi.uploadChunk(
-          uploadId, 
-          chunkIndex, 
-          chunk,
-          (loaded, total) => {
-            if (onProgress) {
-              const chunkProgress = (loaded / total) / totalChunks;
-              const progress = (uploadedChunks + chunkProgress) / totalChunks * 100;
-              onProgress(progress);
-            }
-          }
-        );
-        
-        results.push(result);
-        uploadedChunks++;
-        
-        if (onProgress) {
-          const progress = (uploadedChunks / totalChunks) * 100;
-          onProgress(progress);
-        }
+    if (savedState && savedState.uploadId === uploadId && initResult.resumed) {
+      if (onResume) {
+        onResume(savedState);
       }
-    };
-    
-    const workers = [];
-    for (let i = 0; i < concurrency; i++) {
-      workers.push(uploadNextChunk());
+      uploadedChunks = savedState.uploadedChunks || uploadedChunks;
     }
     
-    await Promise.all(workers);
+    let isPaused = false;
+    let failedChunks = [];
+    const chunkResults = new Map();
     
-    const completeResult = await chunkUploadApi.completeUpload(uploadId);
-    
-    return {
-      success: true,
-      ...completeResult,
-      chunksUploaded: uploadedChunks,
-      totalChunks
+    const isChunkUploaded = (chunkIndex) => {
+      if (initResult.resumed && missingChunks.length > 0) {
+        return !missingChunks.includes(chunkIndex);
+      }
+      return initResult.resumed && chunkIndex < uploadedChunks;
     };
+    
+    const uploadChunkWithRetry = async (chunkIndex) => {
+      if (isPaused) {
+        throw new UploadError('上传已暂停', { isRecoverable: true });
+      }
+      
+      if (chunkResults.has(chunkIndex)) {
+        return chunkResults.get(chunkIndex);
+      }
+      
+      const start = chunkIndex * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const chunk = file.slice(start, end);
+      
+      const result = await chunkUploadApi.uploadChunk(
+        uploadId, 
+        chunkIndex, 
+        chunk,
+        (loaded, total) => {
+          if (onProgress) {
+            const chunkProgress = (loaded / total) / totalChunks;
+            const baseProgress = (uploadedChunks / totalChunks) * 100;
+            const progress = baseProgress + chunkProgress * 100;
+            onProgress(Math.min(progress, 100));
+          }
+        }
+      );
+      
+      chunkResults.set(chunkIndex, result);
+      uploadedChunks++;
+      
+      saveUploadState(fileHash, {
+        uploadId,
+        uploadedChunks,
+        totalChunks,
+        fileName: file.name,
+        fileSize: file.size,
+        consultationId
+      });
+      
+      if (onProgress) {
+        const progress = (uploadedChunks / totalChunks) * 100;
+        onProgress(progress);
+      }
+      
+      return result;
+    };
+    
+    const processQueue = async (queue) => {
+      const concurrency = CONCURRENT_CHUNKS;
+      const workers = [];
+      let queueIndex = 0;
+      
+      const worker = async () => {
+        while (queueIndex < queue.length && !isPaused) {
+          const chunkIndex = queue[queueIndex++];
+          
+          try {
+            await uploadChunkWithRetry(chunkIndex);
+          } catch (error) {
+            if (error instanceof UploadError && error.isRecoverable) {
+              failedChunks.push(chunkIndex);
+              if (onRetry) {
+                onRetry(chunkIndex, error);
+              }
+            } else {
+              throw error;
+            }
+          }
+        }
+      };
+      
+      for (let i = 0; i < concurrency; i++) {
+        workers.push(worker());
+      }
+      
+      await Promise.all(workers);
+    };
+    
+    try {
+      const chunksToUpload = [];
+      for (let i = 0; i < totalChunks; i++) {
+        if (!isChunkUploaded(i)) {
+          chunksToUpload.push(i);
+        }
+      }
+      
+      await processQueue(chunksToUpload);
+      
+      if (failedChunks.length > 0) {
+        console.warn(`有 ${failedChunks.length} 个分片失败，正在重试...`);
+        await processQueue([...failedChunks]);
+      }
+      
+      const finalStatus = await chunkUploadApi.getUploadStatus(uploadId);
+      
+      if (finalStatus && finalStatus.status === 'error') {
+        throw new UploadError(`上传失败: ${finalStatus.errorMessage}`, { isRecoverable: false });
+      }
+      
+      const completeResult = await chunkUploadApi.completeUpload(uploadId);
+      
+      clearUploadState(fileHash);
+      
+      if (onProgress) {
+        onProgress(100);
+      }
+      
+      if (onComplete) {
+        onComplete({
+          success: true,
+          ...completeResult
+        });
+      }
+      
+      return {
+        success: true,
+        ...completeResult,
+        chunksUploaded: uploadedChunks,
+        totalChunks
+      };
+      
+    } catch (error) {
+      if (onError) {
+        onError(error);
+      }
+      
+      if (!(error instanceof UploadError) || !error.isRecoverable) {
+        await chunkUploadApi.abortUpload(uploadId);
+        clearUploadState(fileHash);
+      }
+      
+      throw error;
+    }
+  },
+  
+  pause: (fileHash) => {
+    const state = loadUploadState(fileHash);
+    if (state) {
+      saveUploadState(fileHash, { ...state, paused: true, pausedAt: Date.now() });
+    }
+  },
+  
+  resume: async (file, consultationId = null, callbacks = {}) => {
+    const fileHash = await calculateFileHash(file);
+    const savedState = loadUploadState(fileHash);
+    
+    if (!savedState) {
+      return chunkUploadApi.uploadFileWithChunks(file, consultationId, callbacks);
+    }
+    
+    if (callbacks.onResume) {
+      callbacks.onResume(savedState);
+    }
+    
+    return chunkUploadApi.uploadFileWithChunks(file, consultationId, callbacks);
   }
 };
 

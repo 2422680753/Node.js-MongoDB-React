@@ -1,4 +1,5 @@
-const { Consultation, Lawyer, Document, Message } = require('../models');
+const { Consultation, Lawyer, Document, Message, FileUpload, Review } = require('../models');
+const mongoose = require('mongoose');
 
 class PermissionError extends Error {
   constructor(message) {
@@ -7,6 +8,88 @@ class PermissionError extends Error {
     this.statusCode = 403;
   }
 }
+
+class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ValidationError';
+    this.statusCode = 400;
+  }
+}
+
+const isValidObjectId = (id) => {
+  return mongoose.Types.ObjectId.isValid(id);
+};
+
+const validateLawyerExists = async (lawyerId) => {
+  if (!lawyerId) {
+    throw new ValidationError('律师ID不能为空');
+  }
+  
+  if (!isValidObjectId(lawyerId)) {
+    throw new ValidationError('无效的律师ID格式');
+  }
+  
+  const lawyer = await Lawyer.findOne({ 
+    userId: lawyerId, 
+    isVerified: true,
+    isAvailable: true 
+  });
+  
+  if (!lawyer) {
+    throw new ValidationError('律师不存在或不可用');
+  }
+  
+  return lawyer;
+};
+
+const validateUploadPermission = async (uploadId, userId) => {
+  if (!uploadId) {
+    throw new ValidationError('上传ID不能为空');
+  }
+  
+  if (!isValidObjectId(uploadId)) {
+    const fileUpload = await FileUpload.findOne({ uploadId, userId });
+    if (!fileUpload) {
+      throw new PermissionError('无权限访问此上传会话');
+    }
+    return fileUpload;
+  }
+  
+  const fileUpload = await FileUpload.findById(uploadId);
+  
+  if (!fileUpload) {
+    throw new PermissionError('上传会话不存在');
+  }
+  
+  if (fileUpload.userId.toString() !== userId.toString()) {
+    throw new PermissionError('无权限访问此上传会话');
+  }
+  
+  return fileUpload;
+};
+
+const validateReviewOwnership = async (reviewId, userId) => {
+  if (!reviewId) {
+    throw new ValidationError('评价ID不能为空');
+  }
+  
+  if (!isValidObjectId(reviewId)) {
+    throw new ValidationError('无效的评价ID格式');
+  }
+  
+  const review = await Review.findById(reviewId);
+  
+  if (!review) {
+    throw new PermissionError('评价不存在');
+  }
+  
+  if (review.userId.toString() !== userId.toString()) {
+    throw new PermissionError('无权限操作此评价');
+  }
+  
+  return review;
+};
 
 const checkConsultationPermission = async (consultationId, user) => {
   if (!consultationId) {
@@ -230,6 +313,7 @@ const canAccessOwnData = (model, ownerIdField = 'userId') => {
 
 module.exports = {
   PermissionError,
+  ValidationError,
   checkConsultationPermission,
   checkDocumentPermission,
   checkMessagePermission,
@@ -239,5 +323,9 @@ module.exports = {
   validateConsultationAccess,
   validateDocumentAccess,
   validateMessageAccess,
-  canAccessOwnData
+  canAccessOwnData,
+  validateLawyerExists,
+  validateUploadPermission,
+  validateReviewOwnership,
+  isValidObjectId
 };
